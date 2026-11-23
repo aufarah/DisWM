@@ -228,6 +228,12 @@ def make_env(config, logger, mode, train_eps, eval_eps):
         config.action_repeat)
     env = wrappers.OneHotAction(env)
   elif suite == 'gymnasium':
+    """
+    ini fokus kita: gymnasium (mujoco juga disini)
+    cokot modenya jorok jir.
+
+    Catat: eval == test
+    """
     if config.color_distractor:
       if mode == "train_1" or mode == "eval_1":
         test = False
@@ -244,6 +250,12 @@ def make_env(config, logger, mode, train_eps, eval_eps):
                           step_std=config.step_std, color_setting=config.color_distractor)
     env = wrappers.NormalizeActions(env)
   elif suite == "dmc2gym":
+    """
+    ini fokus kita: dmc2gym
+    cokot modenya jorok jir.
+
+    Catat: eval == test
+    """
     if config.color_distractor:
       if mode == "train_1" or mode == "eval_1":
         test = False
@@ -294,6 +306,15 @@ def make_env(config, logger, mode, train_eps, eval_eps):
   env = wrappers.TimeLimit(env, config.time_limit)
   env = wrappers.SelectAction(env, key='action')
   if (mode == 'train') or (mode == 'eval'):
+    """
+    @comment
+
+    Kamu pasti bingung kan pas cek main() atau tools.simulate(), nyari2 dimana episode ditambah ke replay buffer
+    Jawabnya ada di sini: dia jadi callback. Tapi kapan dipanggil?
+
+    Nyebrang ke tools.py:
+    results = [e.step(a) for e, a in zip(envs, action)]
+    """
     callbacks = [functools.partial(
         process_episode, config, logger, mode, train_eps, eval_eps)]
     env = wrappers.CollectDataset(env, callbacks, config)
@@ -347,6 +368,14 @@ def main(config):
   logdir = logdir / timestamp
   config.traindir = config.traindir or logdir / 'train_eps'
   config.evaldir = config.evaldir or logdir / 'eval_eps'
+
+  """
+  @comment wtf is action_repeat?
+  - so same action will be done n-times consecutively
+  - like 1 agent step -> n env step
+  - here, we use agent step as reference; while the configs.yaml use env step 
+  - by default action_repeat is 2
+  """
   config.steps //= config.action_repeat
   config.eval_every //= config.action_repeat
   config.log_every //= config.action_repeat
@@ -362,9 +391,17 @@ def main(config):
 
   print('Create envs.')
   if config.offline_traindir:
+    """
+    @comment:
+    offline_traindir jadi kita gak perlu setup env dari awal,
+    kalau ga ada wayah 
+
+    default: ga ada
+    """
     directory = config.offline_traindir.format(**vars(config))
   else:
     directory = config.traindir
+
   train_eps = tools.load_episodes(directory, limit=config.dataset_size)
   if config.offline_evaldir:
     directory = config.offline_evaldir.format(**vars(config))
@@ -372,10 +409,28 @@ def main(config):
     directory = config.evaldir
   eval_eps = tools.load_episodes(directory, limit=1)
 
+  """
+  async_env default none
+
+  logic color distractor buat async_env==True belum ada, gausah dipikir dulu
+
+  async_env buat: env jalan di thread sebelah (async ke main thread) ... cmiiw
+
+  config.envs = 1 by default; perhatikan `make`
+  """
   if config.async_env == 'none':
+    """
+    analog dengan
+    def make(mode):
+      return make_env(config, logger, mode, train_eps, eval_eps)
+    """
     make = lambda mode: make_env(config, logger, mode, train_eps, eval_eps)
     if config.color_distractor:
-      # Make two envs with different color setting.
+      """
+      Make two envs with different color setting.
+
+      Perhatikan *_envs_2 ga kepanggil di mula
+      """
       train_envs_1 = [make('train_1') for _ in range(config.envs)]
       eval_envs_1 = [make('eval_1') for _ in range(config.envs)]
       train_envs_2 = [make('train_2') for _ in range(config.envs)]
@@ -397,6 +452,14 @@ def main(config):
 
   real_start_wall_time = time.time()
   if not config.offline_traindir:
+    """
+    prefill (default 2500), jumlah step yang diambil sebelum bisa training
+    di sini dia cuman cek apakah step (tercatat di traindir) sudah lebih dari prefill terconfig atau belom
+
+    config.prefill gak dibagi action_repeat, artinya diset dengan POV agent (bukan env)
+
+    di prefill sini, pakai agen goblog
+    """
     prefill = max(0, config.prefill - count_steps(config.traindir))
     print(f'Prefill dataset ({prefill} steps).')
     if hasattr(acts, 'discrete'):
@@ -409,6 +472,14 @@ def main(config):
       action = random_actor.sample()
       logprob = random_actor.log_prob(action)
       return {'action': action, 'logprob': logprob}, None
+
+    """
+    this function is side effecting!
+    It just ask train_envs to do something
+    after function finished, train_envs changed
+
+    if step > config.prefill -> gaada simulasi train_envs
+    """
     tools.simulate(random_agent, train_envs, prefill)
 
     suite, task = config.task.split('_', 1)
@@ -438,6 +509,14 @@ def main(config):
     agent._wm.dynamics_af.load_state_dict(torch.load(
       os.path.join(config.pretrain_checkpoint_path, 'rssm.pt')))
   elif config.distillation:
+    """
+    @comment:
+    ini yang dipanggil di README.md, bukan fine_tune.
+    Perhatikan ini cuma peduli sama encoder.pt, gak sama decoder.pt
+
+    Why? Karena README.md cuman show distilasi dari video pred -> wm
+    mungkin nanti kalau mau finetune wm->wm pake yang di atas
+    """
     agent._wm.encoder_distillation.load_state_dict(torch.load(os.path.join(config.pretrain_checkpoint_path, 'encoder.pt')))
   elif config.naive_fine_tune:
     agent._wm.encoder.load_state_dict(torch.load(os.path.join(config.pretrain_checkpoint_path, 'encoder.pt')))
@@ -456,6 +535,13 @@ def main(config):
       video_pred = agent._wm.video_pred(next(eval_dataset))
       logger.video('eval_openl', to_np(video_pred))
       if config.traverse:
+        """
+        @comment:
+        Following di README.md, traverse nyala mulu
+        Apa itu traverse:
+          - variating [-9:9, 3] nilai latent, terus liatin hasilnya kek mana
+          - di tensorboard keliatan dalem bentuk imej 7*20, sepanjang eval_every(?)
+        """
         beta_vae_traverse = agent._wm.traverse(next(eval_dataset))
         logger.video('beta_vae_traverse', to_np(beta_vae_traverse))
       eval_policy = functools.partial(agent, training=False)
@@ -464,16 +550,36 @@ def main(config):
         tools.evaluate_score(eval_policy, eval_envs, logdir, episodes=10, logger=logger, start_wall_time=real_start_wall_time)
       else:
         tools.simulate(eval_policy, eval_envs, episodes=10)
+
       print('Start training.')
+
+      """
+      simulate(agent, envs, steps=0, episodes=0, state=None):
+      perhatikan:
+      - config.eval_every -> steps
+      - episodes 0
+      - state = state
+      jadi training bakal terus berjalan sampe step==eval_every
+      """
       state = tools.simulate(agent, train_envs, config.eval_every, state=state)
       torch.save(agent.state_dict(), logdir / 'latest_model.pt')
+
       # Switch to the second environment.
+      """
+      Switch to the second environment.
+
+      Perhatikan pas udah setengah jalan, agent pindah ke env *_envs_2.
+      Info pakai switch_signal.
+      """
       if agent._step >= config.steps / 2 and switch_signal == 0:
         print('Switching envs...')
         train_envs = train_envs_2
         eval_envs = eval_envs_2
         switch_signal = 1
     else:
+      """
+      GAPEDULIII YEEEE
+      """
       print('Start evaluation.')
       video_pred = agent._wm.video_pred(next(eval_dataset))
       logger.video('eval_openl', to_np(video_pred))
@@ -500,6 +606,13 @@ def main(config):
 
 
 if __name__ == '__main__':
+  """
+  @comment
+  - baca args: default dmc2gym
+  - load configs
+  - bikin default, baca config yang sesuai args (default sama dmc2gym), simpen di default
+  - belakang menimpuk yang duluan, jadi dmc2gym nimpuk default  
+  """
   parser = argparse.ArgumentParser()
   parser.add_argument('--configs', nargs='+', required=True)
   args, remaining = parser.parse_known_args()
@@ -510,7 +623,13 @@ if __name__ == '__main__':
     defaults.update(configs[name])
   parser = argparse.ArgumentParser()
       # set the wandb project where this run will be logged
+
+
   for key, value in sorted(defaults.items(), key=lambda x: x[0]):
+    """
+    @comment
+    type args dicast, disimpan di arg_type.
+    """
     arg_type = tools.args_type(value)
     parser.add_argument(f'--{key}', type=arg_type, default=arg_type(value))
 

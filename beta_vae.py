@@ -54,6 +54,7 @@ class BetaVAE_H_Encoder(nn.Module):
     def forward(self, x, pred=False):
         if pred:
             x_img = x['image'][:6].reshape((-1,) + tuple(x['image'][:6].shape[-3:]))
+            # kan asalnya imej itu x,y,channel; ini jadi channel,x,y biar manut cara cnn
             x_img = x_img.permute(0, 3, 1, 2)
         else:
             x_img = x['image'].reshape((-1,) + tuple(x['image'].shape[-3:]))
@@ -121,7 +122,10 @@ class BetaVAE_H_Decoder(nn.Module):
         z = self.feat_to_decoder(feature)
         x_recon = self._decode(z)
         mean = x_recon.reshape(feature.shape[:-1] + self._shape)
+        # 2:nc, 3:x, 4:y --> 3:x, 4:y, 2:nc
         mean = mean.permute(0, 1, 3, 4, 2)  # 50, 50, 64, 64, 3
+
+        #independent: ngubah univariate jadi multivariate (cuman work kalo Sigma diagonal, literally cuman sum)
         return tools.ContDist(torchd.independent.Independent(
             torchd.normal.Normal(mean, 1), len(self._shape)))
 

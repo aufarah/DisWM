@@ -175,9 +175,14 @@ cython_debug/
 
 
 bin
+etc
+share
 lib
 lib64
 datadir
 logdir
 checkpoints
 *.tar.xz
+
+
+*.mp4

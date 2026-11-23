@@ -148,6 +148,14 @@ def simulate(agent, envs, steps=0, episodes=0, state=None):
       action = np.array(action)
     assert len(action) == len(envs)
     # Step envs.
+    """
+    @comment:
+    di sini letak envs (alias e) memanggil step.
+    
+    mampir ke wrapper.py, nanti si step anjing ini bakal manggil callback:
+    for callback in self._callbacks:
+        callback(episode)
+    """
     results = [e.step(a) for e, a in zip(envs, action)]
     obs, reward, done = zip(*[p[:3] for p in results])
     obs = list(obs)
@@ -182,6 +190,11 @@ def simulate_af(agent, envs, steps=0, episodes=0, state=None):
       reward = [reward[i]*(1-done[i]) for i in range(len(envs))]
     # Step agents.
     obs = {k: np.stack([o[k] for o in obs]) for k in obs[0]}
+
+    """
+    @comment
+    perhatikan bahwa agent dipanggil didieu
+    """
     action, agent_state = agent(obs, done, agent_state, reward)
     if isinstance(action, dict):
       action = [
