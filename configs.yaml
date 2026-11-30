@@ -40,8 +40,13 @@ defaults:
   pretrain_checkpoint_path: './checkpoints'
 
   # Beta-Vae setting
-  beta_vae: False
+  beta_vae: True
+  tcvae: True
   beta_vae_beta: 0.015
+  beta_vae_alpha: 0.015
+  beta_vae_gamma: 0.015
+  beta_warmup_steps: 150000
+  warmup: False
   z_dim: 20
   traverse: False
 
@@ -380,6 +385,10 @@ dmc2gym:
   eval_every: 1e4
   log_every: 1e4
   prefill: 2500
+  # steps: 1e6
+  # eval_every: 1e1
+  # log_every: 1e1
+  # prefill: 10
   dataset_size: 0
   pretrain: 100
 

@@ -14,7 +14,9 @@ import beta_vae
 import torch.nn.functional as F
 import wandb
 import exploration as expl
-
+from einops import rearrange, reduce
+from torch.distributions import Normal, Independent
+import math
 
 class WorldModel(nn.Module):
 
@@ -31,6 +33,7 @@ class WorldModel(nn.Module):
     self.naive_fine_tune = config.naive_fine_tune
 
     self.beta_vae = config.beta_vae
+    self.tcvae = config.tcvae
     if self.beta_vae:
       embed_size = config.z_dim
 
@@ -124,6 +127,11 @@ class WorldModel(nn.Module):
 
     # the beta value of beta-VAE
     self.beta = config.beta_vae_beta
+    self.alpha = config.beta_vae_alpha
+    self.gamma = config.beta_vae_gamma
+    self.beta_warmup_steps = config.beta_warmup_steps
+    self.warmup = config.warmup
+    self.dataset_length = 0
 
     if config.intr_beta != 0 and config.fine_tune:
       self.intr_bonus = expl.VideoIntrBonus(
@@ -135,8 +143,10 @@ class WorldModel(nn.Module):
         config.beta_type,
       )
 
-  def _train(self, data):
+  def _train(self, data, dataset_length=0):
+    self.dataset_length = dataset_length
     data = self.preprocess(data)
+    # print(f"ayoayo \n\n besar data {data['image'].size}\n\n")
     if self.naive_fine_tune:
       data['action'] = torch.nn.functional.pad(data['action'], (0, self._config.action_num_gap))
     with tools.RequiresGrad(self):
@@ -146,6 +156,9 @@ class WorldModel(nn.Module):
           mu, logvar, embed = self.encoder(data, pred=False)
           total_kld, dim_wise_kld, mean_kld = self.kl_divergence(mu, logvar)
           total_b_vae_kld = total_kld[0]
+          if self.tcvae:
+            index_code_mi, total_correlation, dimension_wise_kl = self.kl_divergence_tcvae(mu, logvar, embed)
+
           if self.distillation:
             mu_dis, logvar_dis, embed_dis = self.encoder_distillation(data, pred=False)
         else:
@@ -200,13 +213,30 @@ class WorldModel(nn.Module):
           if name == 'reward' and self.fine_tune:
             inp = inp[:, :intr_rew_len]
           pred = head(inp)
-          like = pred.log_prob(data[name])
+          like = pred.log_prob(data[name]) #image reconstruction loss
           likes[name] = like
-
+          
           # compute KL loss
           if name == 'image' and self.beta_vae:
-            # add beta-VAE KL loss for DisWM
-            losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + self.beta * total_b_vae_kld
+            # add beta-VAE KL loss for DisWM, image_losses
+            
+            if (self.warmup):
+              progress = min(1.0, self._step  / max(1, self.beta_warmup_steps))
+              if self.tcvae:
+                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + progress * (
+                                self.alpha * index_code_mi +
+                                self.beta * total_correlation + 
+                                self.gamma * dimension_wise_kl) 
+              else:
+                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + progress * self.beta * total_b_vae_kld
+            else:
+              if self.tcvae:
+                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + (
+                                              self.alpha * index_code_mi +
+                                              self.beta * total_correlation + 
+                                              self.gamma * dimension_wise_kl) 
+              else:
+                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + self.beta * total_b_vae_kld
           else:
             losses[name] = -torch.mean(like) * self._scales.get(name, 1.0)
 
@@ -233,7 +263,12 @@ class WorldModel(nn.Module):
     metrics['kl_free'] = kl_free
     metrics['kl_scale'] = kl_scale
     if self.beta_vae:
-      metrics['beta_vae_kl_loss'] = to_np(total_b_vae_kld)
+      if self.tcvae:
+        metrics['index_code_mi_loss'] = to_np(index_code_mi)
+        metrics['total_correlation_loss'] = to_np(total_correlation)
+        metrics['dimension_wise_kl_loss'] = to_np(dimension_wise_kl)
+      else:
+        metrics['total_b_vae_kld_loss'] = to_np[total_b_vae_kld]
     if self.fine_tune:
       metrics['action_free_kl_loss'] = to_np(kl_loss_af)
     if self.distillation:
@@ -254,6 +289,13 @@ class WorldModel(nn.Module):
             embed=embed, feat=self.dynamics.get_feat(post),
             kl=kl_value, postent=self.dynamics.get_dist(post).entropy())
     post = {k: v.detach() for k, v in post.items()}
+    # if self.beta_vae:
+    #   print("[DBG] beta_vae metrics:",
+    #         {k: metrics[k] for k in ('index_code_mi_loss','total_correlation_loss','dimension_wise_kl_loss')
+    #         if k in metrics})
+    # else:
+    #     print("[DBG] beta_vae is False — TCVAE metrics not computed")
+    # print("[DBG] all metric keys:", list(metrics.keys()))
     return post, context, metrics
 
   def preprocess(self, obs):
@@ -322,6 +364,71 @@ class WorldModel(nn.Module):
     loss = F.kl_div(embed, embed_distillation, reduction='batchmean')
     return loss
 
+  # Beta-VAE KL loss function.
+  def kl_divergence_tcvae(self, mu, logvar, embed):
+    DEVICE = self._config.device
+    # mu and logvar come from BetaVAE encoder
+    # batch size is inferred from index 0 of mu
+    dataset_length = self.dataset_length
+    batch_size = mu.size(0)
+    mu, logvar, embeds    = mu.squeeze(0), logvar.squeeze(0), embed.squeeze(0)   # drop junk batch if present
+    embeds = rearrange(embed.squeeze(0), 'b t k -> (b t) k')   # (2500, 20)
+    std = torch.exp(0.5 * logvar)
+    
+    # params on the j-axis, sample on the i-axis
+    embeds_original = embeds                               #(N_i, K)
+    embeds = rearrange(embeds,      'i k -> i 1 k')        # (N_i, 1, K)
+    mu_j   = rearrange(mu,     'j k -> 1 j k')        # (1, N_j, K)
+    std_j  = rearrange(std,    'j k -> 1 j k')        # (1, N_j, K)
+
+    dataset_length = 163150  # just example
+    batch_size = mu.size(0)
+
+    # UNIVARIATE NORMAL
+    # log_pz_normal[i] show a value of log prior(embeds_i, n_i), where embeds_i is sampled from distribution where n_i is the input
+    d = mu_j.size(-1)
+    mu_normal = torch.zeros(d, device=DEVICE)
+    std_normal = torch.ones(d, device=DEVICE) 
+    log_pz_normal = Normal(mu_normal, std_normal).log_prob(embeds_original)
+    
+    # log_qz_condn[i] show a value of log q(embeds_i, n_i), where embeds_i is sampled from distribution where n_i is the input
+    log_qz_condn = Independent(Normal(mu_j, std_j), 1).log_prob(embeds_original).squeeze(0)
+
+
+    # UNIVARIATE
+    # log_qz_n_univ[i,j] show a vector of log q(embeds_i|n_j)
+    log_qz_n_univ = Normal(mu_j, std_j).log_prob(embeds)    # (N_i, N_j, K)
+    
+    # MULTIVARIATE
+    # log_qz_n_univ[i,j] show a value of log q(embeds_i|n_j)
+    log_qz_n_mv     = Independent(Normal(mu_j, std_j), 1).log_prob(embeds)    # (N_i, N_j)
+
+    # compute log q(z) ~= logsumexp_m(q(z|x_m)) / (M*N)
+    # Exp and Collapsing j in that minibatch (m_j)
+    # note: math.log(batch_size * dataset_length) IS VERY CATASTROPHIC, it's 14!
+    qzi_univ_collapse_j = log_qz_n_univ.exp().sum(1)
+    qzi_mv_collapse_j = log_qz_n_mv.exp().sum(1)
+
+    qzi_univ = qzi_univ_collapse_j/(batch_size)   # (N_i, K)
+    qzi_mv = qzi_mv_collapse_j/(batch_size)       # (N_i)
+
+    # Log and Collapsing i in that minibatch (m_i)
+    # For multivariate, it's because the Sum operation is over sample
+    # For univariate, also because each dimension calculated separately 
+    univ_term = qzi_univ.log().sum(0) # (K)
+    mv_term = qzi_mv.log().sum(0)     # (1)
+
+    entropy_qz_univ = -1* qzi_univ.log().sum(0) / batch_size  # (K)
+    entropy_qz_mv = -1*qzi_mv.log().sum(0) / batch_size      # scalar
+    entropy_qz_condn = -1 * log_qz_condn.sum(0) / batch_size # scalar
+    entropy_pz_normal = -1 * log_pz_normal.sum(0)/ batch_size # (K)
+
+    index_code_mi     = entropy_qz_mv - entropy_qz_condn 
+    total_correlation = entropy_qz_univ.sum(0) - entropy_qz_mv
+    dimension_wise_kl = (entropy_pz_normal - entropy_qz_univ).sum(0)
+
+    return index_code_mi, total_correlation, dimension_wise_kl
+  
   # Beta-VAE KL loss function.
   def kl_divergence(self, mu, logvar):
     batch_size = mu.size(0)

@@ -70,6 +70,7 @@ class WorldModel(nn.Module):
     self.beta = config.beta_vae_beta
 
 
+
   def _train(self, data):
     data = self.preprocess(data)
 

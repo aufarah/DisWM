@@ -32,8 +32,9 @@ to_np = lambda x: x.detach().cpu().numpy()
 
 class Dreamer(nn.Module):
 
-  def __init__(self, config, logger, dataset):
+  def __init__(self, config, logger, dataset, train_stats):
     super(Dreamer, self).__init__()
+    self._train_stats = train_stats
     self._config = config
     self._logger = logger
     self._should_log = tools.Every(config.log_every)
@@ -172,7 +173,10 @@ class Dreamer(nn.Module):
 
   def _train(self, data):
     metrics = {}
-    post, context, mets = self._wm._train(data)
+    dataset_length = self._train_stats['dataset_length']
+    post, context, mets = self._wm._train(
+        data, dataset_length
+    )
     metrics.update(mets)
     start = post
     if self._config.pred_discount:  # Last step could be terminal.
@@ -208,7 +212,7 @@ def make_dataset(episodes, config):
   return dataset
 
 
-def make_env(config, logger, mode, train_eps, eval_eps):
+def make_env(config, logger, mode, train_eps, eval_eps, train_stats):
   suite, task = config.task.split('_', 1)
   if suite == 'dmc':
     env = wrappers.DeepMindControl(task, config.action_repeat, config.size)
@@ -316,13 +320,13 @@ def make_env(config, logger, mode, train_eps, eval_eps):
     results = [e.step(a) for e, a in zip(envs, action)]
     """
     callbacks = [functools.partial(
-        process_episode, config, logger, mode, train_eps, eval_eps)]
+        process_episode, config, logger, mode, train_eps, eval_eps, train_stats)]
     env = wrappers.CollectDataset(env, callbacks, config)
   env = wrappers.RewardObs(env)
   return env
 
 
-def process_episode(config, logger, mode, train_eps, eval_eps, episode):
+def process_episode(config, logger, mode, train_eps, eval_eps, train_stats, episode):
   global eval_score
   directory = dict(train=config.traindir, eval=config.evaldir)[mode]
   cache = dict(train=train_eps, eval=eval_eps)[mode]
@@ -342,7 +346,15 @@ def process_episode(config, logger, mode, train_eps, eval_eps, episode):
       else:
         del cache[key]
     logger.scalar('dataset_size', total + length)
+
   cache[str(filename)] = episode
+
+  if mode == 'train':
+      train_stats['dataset_length'] = sum(
+          len(ep['reward']) - 1
+          for ep in train_eps.values()
+      )
+
   print(f'{mode.title()} episode has {length} steps and return {score:.1f}.')
   if mode == 'eval':
     eval_score.append(score)
@@ -361,6 +373,7 @@ def process_episode(config, logger, mode, train_eps, eval_eps, episode):
 def main(config):
   global eval_score
   eval_score = []
+
   timestamp = datetime.now().strftime('%Y%m%dT%H%M%S')
   logdir = pathlib.Path(config.logdir).expanduser()
   logdir = logdir / config.task
@@ -409,6 +422,13 @@ def main(config):
     directory = config.evaldir
   eval_eps = tools.load_episodes(directory, limit=1)
 
+  train_stats = {
+    'dataset_length': sum(
+        len(ep['reward']) - 1
+        for ep in train_eps.values()
+    )
+  }
+
   """
   async_env default none
 
@@ -424,7 +444,7 @@ def main(config):
     def make(mode):
       return make_env(config, logger, mode, train_eps, eval_eps)
     """
-    make = lambda mode: make_env(config, logger, mode, train_eps, eval_eps)
+    make = lambda mode: make_env(config, logger, mode, train_eps, eval_eps, train_stats)
     if config.color_distractor:
       """
       Make two envs with different color setting.
@@ -442,7 +462,7 @@ def main(config):
       eval_envs = [make('eval') for _ in range(config.envs)]
   else:
     make_async_env = lambda mode: wrappers.Async(
-      functools.partial(make_env, config, logger, mode, train_eps, eval_eps), config.async_env
+      functools.partial(make_env, config, logger, mode, train_eps, eval_eps, train_stats), config.async_env
     )
     train_envs = [make_async_env("train") for _ in range(config.envs)]
     eval_envs = [make_async_env("eval") for _ in range(config.envs)]
@@ -493,8 +513,11 @@ def main(config):
 
   print('Simulate agent.')
   train_dataset = make_dataset(train_eps, config)
+
   eval_dataset = make_dataset(eval_eps, config)
-  agent = Dreamer(config, logger, train_dataset).to(config.device)
+  agent = Dreamer(
+    config, logger, train_dataset, train_stats
+  ).to(config.device)
   agent.requires_grad_(requires_grad=False)
   if (logdir / 'latest_model.pt').exists():
     agent.load_state_dict(torch.load(logdir / 'latest_model.pt'))
