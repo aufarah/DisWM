@@ -10,7 +10,7 @@ from torch.fx.experimental.migrate_gradual_types.operation import op_neq
 import networks
 import tools
 to_np = lambda x: x.detach().cpu().numpy()
-import beta_vae
+import beta_vae, pmax
 import torch.nn.functional as F
 import wandb
 import exploration as expl
@@ -34,6 +34,8 @@ class WorldModel(nn.Module):
 
     self.beta_vae = config.beta_vae
     self.tcvae = config.tcvae
+    self.encoder_kind = config.encoder_kind
+    self.LAMBDA_PM = 1
     if self.beta_vae:
       embed_size = config.z_dim
 
@@ -41,6 +43,15 @@ class WorldModel(nn.Module):
       self.encoder = beta_vae.BetaVAE_H_Encoder(z_dim=embed_size, nc=3)
       if self.distillation:
         self.encoder_distillation = beta_vae.BetaVAE_H_Encoder(z_dim=embed_size, nc=3)
+    elif self.encoder_kind=='pmax':
+      embed_size = config.z_dim
+      self.z_dim = config.z_dim
+      # pmax.Encoder returns flattened CNN features [B*T, output_dim].
+      # Project them to config.z_dim and restore [B, T, z_dim] for the RSSM.
+      self.encoder = pmax.Encoder(z_dim=embed_size, nc=3)
+      self.encoder_projection = nn.Linear(self.encoder.output_dim, embed_size)
+      self.predictor = pmax.PredictabilityMinimizationPredictor(
+          latent_dim=embed_size, hidden_dim=128)
     else:
       self.encoder = networks.ConvEncoder(config.grayscale,
                                           config.cnn_depth, config.act, config.encoder_kernels)
@@ -101,6 +112,8 @@ class WorldModel(nn.Module):
       feat_size = config.dyn_stoch + config.dyn_deter
     if self.beta_vae:
       self.heads['image'] = beta_vae.BetaVAE_H_Decoder(shape=shape, feat_size=feat_size, z_dim=embed_size, nc=3)
+    elif self.encoder_kind=='pmax':
+      self.heads['image'] = pmax.Decoder(shape=shape, feat_size=feat_size, z_dim=embed_size, nc=3)
     else:
       self.heads['image'] = networks.ConvDecoder(
           feat_size,  # pytorch version
@@ -117,10 +130,26 @@ class WorldModel(nn.Module):
       assert name in self.heads, name
     if config.distillation:
       self.encoder_distillation.requires_grad_(False)
-    self._model_opt = tools.Optimizer(
-        'model', self.parameters(), config.model_lr, config.opt_eps, config.grad_clip,
-        config.weight_decay, opt=config.opt,
-        use_amp=self._use_amp)
+    if self.encoder_kind == 'pmax':
+      # The world-model optimizer must not own predictor parameters.
+      self._model_params = [
+          p for name, p in self.named_parameters()
+          if not name.startswith('predictor.')
+      ]
+      self._model_opt = tools.Optimizer(
+          'model', self._model_params, config.model_lr, config.opt_eps,
+          config.grad_clip, config.weight_decay, opt=config.opt,
+          use_amp=self._use_amp)
+      self._predictor_opt = tools.Optimizer(
+          'predictor', self.predictor.parameters(), config.model_lr,
+          config.opt_eps, config.grad_clip, config.weight_decay,
+          opt=config.opt, use_amp=self._use_amp)
+    else:
+      self._model_params = list(self.parameters())
+      self._model_opt = tools.Optimizer(
+          'model', self._model_params, config.model_lr, config.opt_eps,
+          config.grad_clip, config.weight_decay, opt=config.opt,
+          use_amp=self._use_amp)
 
     self._scales = dict(
         reward=config.reward_scale, discount=config.discount_scale)
@@ -129,6 +158,7 @@ class WorldModel(nn.Module):
     self.beta = config.beta_vae_beta
     self.alpha = config.beta_vae_alpha
     self.gamma = config.beta_vae_gamma
+    self.beta_vae_reconweight = config.beta_vae_reconweight
     self.beta_warmup_steps = config.beta_warmup_steps
     self.warmup = config.warmup
     self.dataset_length = 0
@@ -142,6 +172,7 @@ class WorldModel(nn.Module):
         config.intr_reward_norm,
         config.beta_type,
       )
+
 
   def _train(self, data, dataset_length=0):
     self.dataset_length = dataset_length
@@ -161,6 +192,21 @@ class WorldModel(nn.Module):
 
           if self.distillation:
             mu_dis, logvar_dis, embed_dis = self.encoder_distillation(data, pred=False)
+        elif self.encoder_kind == 'pmax':
+          # Phase A: freeze predictor weights, but keep the computation
+          # differentiable with respect to the encoder embedding.
+          set_requires_grad(self.predictor, False)
+
+          embed = self._encode_pmax(data)
+          pm_embed = embed.reshape(-1, self.z_dim)
+
+          predictor_loss_for_encoder = self.predictor.predictor_loss(pm_embed)
+          independence_loss = self.predictor.independence_objective(pm_embed)
+          encoder_pmax_loss = (
+              -predictor_loss_for_encoder
+              + self.LAMBDA_PM * independence_loss
+          )
+
         else:
           embed = self.encoder(data)
           if self.distillation:
@@ -213,7 +259,7 @@ class WorldModel(nn.Module):
           if name == 'reward' and self.fine_tune:
             inp = inp[:, :intr_rew_len]
           pred = head(inp)
-          like = pred.log_prob(data[name]) #image reconstruction loss
+          like = pred.log_prob(data[name])
           likes[name] = like
           
           # compute KL loss
@@ -223,20 +269,25 @@ class WorldModel(nn.Module):
             if (self.warmup):
               progress = min(1.0, self._step  / max(1, self.beta_warmup_steps))
               if self.tcvae:
-                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + progress * (
+                losses[name] = -torch.mean(like) * self.beta_vae_reconweight + progress * (
                                 self.alpha * index_code_mi +
                                 self.beta * total_correlation + 
                                 self.gamma * dimension_wise_kl) 
               else:
-                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + progress * self.beta * total_b_vae_kld
+                losses[name] = -torch.mean(like) * self.beta_vae_reconweight + progress * self.beta * total_b_vae_kld
             else:
               if self.tcvae:
-                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + (
+                losses[name] = -torch.mean(like) * self.beta_vae_reconweight + (
                                               self.alpha * index_code_mi +
                                               self.beta * total_correlation + 
                                               self.gamma * dimension_wise_kl) 
               else:
-                losses[name] = -torch.mean(like) * self._scales.get(name, 1.0) + self.beta * total_b_vae_kld
+                losses[name] = -torch.mean(like) * self.beta_vae_reconweight + self.beta * total_b_vae_kld
+          elif name == 'image' and self.encoder_kind=="pmax":
+            #recon loss also backpropagated to encoder, because it's already included in model-loss, but it's okay.
+            #also inlcuded: maximizing factor-predictor loss
+            losses[name] = -torch.mean(like) * self.beta_vae_reconweight + encoder_pmax_loss
+            pass
           else:
             losses[name] = -torch.mean(like) * self._scales.get(name, 1.0)
 
@@ -254,7 +305,32 @@ class WorldModel(nn.Module):
             model_loss = sum(losses.values()) + kl_loss + eta * kl_loss_dis
         else:
           model_loss = sum(losses.values()) + kl_loss
-      metrics = self._model_opt(model_loss, self.parameters())
+
+      if self.encoder_kind == 'pmax':
+        # ======================================================
+        # PHASE A: update encoder + world model; predictor frozen.
+        # ======================================================
+        set_requires_grad(self.encoder, True)
+        set_requires_grad(self.encoder_projection, True)
+        set_requires_grad(self.predictor, False)
+
+        metrics = self._model_opt(model_loss, self._model_params)
+
+        # ======================================================
+        # PHASE B: update predictor only; encoder output detached.
+        # ======================================================
+        set_requires_grad(self.encoder, False)
+        set_requires_grad(self.encoder_projection, False)
+        set_requires_grad(self.predictor, True)
+
+        predictor_loss = self.predictor.predictor_loss(pm_embed.detach())
+        predictor_metrics = self._predictor_opt(
+            predictor_loss, self.predictor.parameters()
+        )
+      else:
+        metrics = self._model_opt(model_loss, self._model_params)
+
+
 
 
 
@@ -262,13 +338,17 @@ class WorldModel(nn.Module):
     metrics['kl_balance'] = kl_balance
     metrics['kl_free'] = kl_free
     metrics['kl_scale'] = kl_scale
+    metrics['reconstruction_loss'] = to_np(-1 * torch.mean(likes['image']))
+    if self.encoder_kind == 'pmax':
+      # tools.Optimizer already converts returned losses to NumPy scalars.
+      metrics['predictor_loss'] = predictor_metrics['predictor_loss']
     if self.beta_vae:
+      metrics['beta_vae_kl_loss'] = to_np(total_b_vae_kld)
       if self.tcvae:
         metrics['index_code_mi_loss'] = to_np(index_code_mi)
         metrics['total_correlation_loss'] = to_np(total_correlation)
         metrics['dimension_wise_kl_loss'] = to_np(dimension_wise_kl)
-      else:
-        metrics['total_b_vae_kld_loss'] = to_np[total_b_vae_kld]
+        
     if self.fine_tune:
       metrics['action_free_kl_loss'] = to_np(kl_loss_af)
     if self.distillation:
@@ -298,6 +378,22 @@ class WorldModel(nn.Module):
     # print("[DBG] all metric keys:", list(metrics.keys()))
     return post, context, metrics
 
+  def _encode_pmax(self, data):
+    """Encode [B, T, H, W, C] images into [B, T, config.z_dim]."""
+    embed = self.encoder(data, pred=False)
+    batch_size, time_steps = data['image'].shape[:2]
+
+    # expected_shape = (batch_size * time_steps, self.encoder.output_dim)
+    # if raw_embed.ndim != 2 or tuple(raw_embed.shape) != expected_shape:
+    #   raise RuntimeError(
+    #       f'Expected pmax CNN output {expected_shape}, '
+    #       f'got {tuple(raw_embed.shape)}. Encoder.forward() must return '
+    #       'flattened CNN features [B*T, output_dim].'
+    #   )
+
+    # embed = self.encoder_projection(raw_embed)
+    return embed.reshape(batch_size, time_steps, self.z_dim)
+
   def preprocess(self, obs):
     obs = obs.copy()
     obs['image'] = torch.Tensor(obs['image']) / 255.0 - 0.5
@@ -322,6 +418,8 @@ class WorldModel(nn.Module):
     truth = data['image'][:6] + 0.5
     if self.beta_vae:
       mu, logvar, embed = self.encoder(data, pred=True)
+    elif self.encoder_kind == 'pmax':
+      embed = self._encode_pmax(data)
     else:
       embed = self.encoder(data)
     if self.fine_tune:
@@ -409,25 +507,21 @@ class WorldModel(nn.Module):
     qzi_univ_collapse_j = log_qz_n_univ.exp().sum(1)
     qzi_mv_collapse_j = log_qz_n_mv.exp().sum(1)
 
-    qzi_univ = qzi_univ_collapse_j/(batch_size)   # (N_i, K)
-    qzi_mv = qzi_mv_collapse_j/(batch_size)       # (N_i)
+    qzi_univ = qzi_univ_collapse_j / batch_size + 1e-12
+    qzi_mv   = qzi_mv_collapse_j   / batch_size + 1e-12
 
-    # Log and Collapsing i in that minibatch (m_i)
-    # For multivariate, it's because the Sum operation is over sample
-    # For univariate, also because each dimension calculated separately 
-    univ_term = qzi_univ.log().sum(0) # (K)
-    mv_term = qzi_mv.log().sum(0)     # (1)
+    entropy_qz_univ   = -qzi_univ.clamp(min=1e-12).log().sum(0) / batch_size
+    entropy_qz_mv     = -qzi_mv.clamp(min=1e-12).log().sum(0)   / batch_size
+    entropy_qz_condn  = -log_qz_condn.clamp(min=-1e10).sum(0)  / batch_size
+    entropy_pz_normal = -log_pz_normal.clamp(min=-1e10).sum(0) / batch_size
 
-    entropy_qz_univ = -1* qzi_univ.log().sum(0) / batch_size  # (K)
-    entropy_qz_mv = -1*qzi_mv.log().sum(0) / batch_size      # scalar
-    entropy_qz_condn = -1 * log_qz_condn.sum(0) / batch_size # scalar
-    entropy_pz_normal = -1 * log_pz_normal.sum(0)/ batch_size # (K)
-
-    index_code_mi     = entropy_qz_mv - entropy_qz_condn 
+    index_code_mi     = entropy_qz_mv - entropy_qz_condn
     total_correlation = entropy_qz_univ.sum(0) - entropy_qz_mv
     dimension_wise_kl = (entropy_pz_normal - entropy_qz_univ).sum(0)
 
-    return index_code_mi, total_correlation, dimension_wise_kl
+    return (torch.nan_to_num(index_code_mi),
+            torch.nan_to_num(total_correlation),
+            torch.nan_to_num(dimension_wise_kl))
   
   # Beta-VAE KL loss function.
   def kl_divergence(self, mu, logvar):
@@ -458,39 +552,104 @@ class WorldModel(nn.Module):
     return recon_loss
   
 
-  # Beta-VAE traversal function.
+# Beta-VAE traversal function.
   def traverse(self, data, limit=9, inter=3, loc=-1):
     data = self.preprocess(data)
-    mu, logvar, embed = self.encoder(data, pred=True)
-    interpolation = torch.arange(-limit, limit + 0.1, inter)
+    if self.encoder_kind == 'pmax':
+        raw_embed = self.encoder(data, pred=False)
+
+        print("\n--- PMax traversal diagnostics ---")
+        print("Image shape:", data['image'].shape)
+        print("Action shape:", data['action'].shape)
+        print("Raw embedding shape:", raw_embed.shape)
+
+        embed = raw_embed
+
+        print("Projected embedding shape:", embed.shape)
+        print("Expected z_dim:", self.z_dim)
+        print("---------------------------------\n")
+
+        batch_size, time_steps = data['image'].shape[:2]
+        embed = embed.reshape(batch_size, time_steps, self.z_dim)
+
+    else:
+        mu, logvar, embed = self.encoder(data, pred=True)
+
+    interpolation = torch.arange(
+        -limit, limit + 0.1, inter, device=embed.device
+    )
+
     rows = []
+    traversed_rows = []
+
     for row in range(self.z_dim):
-      samples = []
-      if loc != -1 and row != loc:
-        continue
-      z = embed.clone()
-      for val in interpolation:
-        z[:, :, row] = val + embed[:, :, row]
-        if self.fine_tune:
-          post, prior = self.dynamics_af.observe_action_free(z[:1, 49:])
-          embed_af = self.dynamics_af.get_feat(post)
-          states, _ = self.dynamics.observe(embed_af, data['action'][:1, 49:])
-        else:
-          states, _ = self.dynamics.observe(z[:1, 49:], data['action'][:1, 49:])
-        recon = self.heads['image'](self.dynamics.get_feat(states)).mode()[:1]
-        model = recon + 0.5
-        samples.append(model)
-      samples = torch.cat(samples, 0)
-      rows.append(samples)
-    # save transversal image for wandb
-    image = torch.cat(rows, 2)
-    image = image.reshape(7, self.z_dim * 64, 64, 3) * 255
-    image = image.permute(1, 0, 2, 3).reshape(self.z_dim*64, 7*64, 3)
-    image = np.clip(image.cpu().numpy(), 0, 255).astype(np.uint8)
+        if loc != -1 and row != loc:
+            continue
+
+        traversed_rows.append(row)
+        samples = []
+
+        for val in interpolation:
+            z = embed.clone()
+            z[:, :, row] = val + embed[:, :, row]
+
+            if self.fine_tune:
+                post, prior = self.dynamics_af.observe_action_free(z[:1, 49:])
+                embed_af = self.dynamics_af.get_feat(post)
+                states, _ = self.dynamics.observe(
+                    embed_af, data['action'][:1, 49:]
+                )
+            else:
+                states, _ = self.dynamics.observe(
+                    z[:1, 49:], data['action'][:1, 49:]
+                )
+
+            recon = self.heads['image'](
+                self.dynamics.get_feat(states)
+            ).mode()[:1]
+
+            model = recon + 0.5
+            samples.append(model)
+
+        samples = torch.cat(samples, 0)
+        rows.append(samples)
+
+    # Concatenate traversals across latent dimensions.
+    result = torch.cat(rows, 2)
+
+    # Save traversal image for wandb.
+    num_interpolations = len(interpolation)
+    num_rows = len(rows)
+
+    image = result.reshape(
+        num_interpolations,
+        num_rows * 64,
+        64,
+        3
+    ) * 255
+
+    image = image.permute(1, 0, 2, 3).reshape(
+        num_rows * 64,
+        num_interpolations * 64,
+        3
+    )
+
+    image = np.clip(
+        image.cpu().numpy(), 0, 255
+    ).astype(np.uint8)
+
     image = Image.fromarray(image, 'RGB')
-    image = wandb.Image(image, caption="z_dim:{}, val:gt+({})".format(row + 1, val))
-    wandb.log({"traversal image": image})
-    return torch.cat(rows, 2)
+
+    wandb_image = wandb.Image(
+        image,
+        caption="z_dim:{}, val:gt+({})".format(
+            traversed_rows[-1] + 1, val
+        )
+    )
+
+    wandb.log({"traversal image": wandb_image})
+
+    return result
 
 
 class ImagBehavior(nn.Module):
@@ -674,3 +833,6 @@ class ImagBehavior(nn.Module):
       self._updates += 1
 
 
+def set_requires_grad(module, enabled):
+    for parameter in module.parameters():
+        parameter.requires_grad_(enabled)

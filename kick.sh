@@ -13,7 +13,7 @@ python dreamer.py --configs defaults dmc2gym \
 python dreamer.py --device 'cuda:0' --task dmc2gym_walker_walk \
     --logdir $log_directory \
     --pretrain_checkpoint_path ./checkpoints/dmc2gym_cheetah_run \
-    --seed 0 --configs defaults dmc2gym --traverse True --beta_vae True \
+    --seed 0 --configs defaults dmc2gym --traverse True --beta_vae True  --tcvae False\
     --method_name 'diswm' --cross_domain False \
     --distillation True --color_distractor True
 
@@ -37,6 +37,14 @@ python dreamer.py --device 'cuda:0' --task dmc2gym_walker_walk \
 
 # TCVAE BLOCK
 # Change the alpha-beta-gamma in configs.yaml!
+
+# Default - Without Distillation nor Annealing
+python dreamer.py --device 'cuda:0' --task dmc2gym_walker_walk \
+    --logdir $log_directory \
+    --seed 0 --configs defaults dmc2gym --traverse True --beta_vae True  --warmup False \
+    --method_name 'diswm' --cross_domain False \
+    --distillation False --color_distractor True
+
 # For training WM beta_vae_beta = 1, i.e. regular VAE + KL annealing
 python dreamer.py --device 'cuda:0' --task dmc2gym_walker_walk \
     --logdir $log_directory \

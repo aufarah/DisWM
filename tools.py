@@ -7,7 +7,6 @@ import re
 import time
 import uuid
 from pprint import pprint
-import wandb
 import numpy as np
 import torch
 from torch import nn
@@ -16,6 +15,15 @@ from torch import distributions as torchd
 from torch.utils.data import Dataset
 from torch.utils.tensorboard import SummaryWriter
 
+import sys
+from unittest.mock import MagicMock
+
+sys.modules["wandb"] = MagicMock()
+sys.modules["wandb.apis"] = MagicMock()
+sys.modules["wandb.apis.internal"] = MagicMock()
+sys.modules["wandb.sdk"] = MagicMock()
+sys.modules["wandb.sdk.internal"] = MagicMock()
+import wandb
 
 class RequiresGrad:
 

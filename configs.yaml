@@ -41,7 +41,8 @@ defaults:
 
   # Beta-Vae setting
   beta_vae: True
-  tcvae: True
+  tcvae: False
+  beta_vae_reconweight: 1
   beta_vae_beta: 0.015
   beta_vae_alpha: 0.015
   beta_vae_gamma: 0.015
@@ -49,6 +50,9 @@ defaults:
   warmup: False
   z_dim: 20
   traverse: False
+
+  # Encoder kind setting
+  encoder_kind: 'pmax'
 
   # color distractor setting
   color_distractor: False
