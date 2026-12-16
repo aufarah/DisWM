@@ -307,28 +307,28 @@ class WorldModel(nn.Module):
           model_loss = sum(losses.values()) + kl_loss
 
       if self.encoder_kind == 'pmax':
-        # ======================================================
-        # PHASE A: update encoder + world model; predictor frozen.
-        # ======================================================
-        set_requires_grad(self.encoder, True)
-        set_requires_grad(self.encoder_projection, True)
-        set_requires_grad(self.predictor, False)
+          # ======================================================
+          # PHASE A: update encoder + world model; predictor frozen.
+          # ======================================================
+          set_requires_grad(self.encoder, True)
+          set_requires_grad(self.encoder_projection, True)
+          set_requires_grad(self.predictor, False)
 
-        metrics = self._model_opt(model_loss, self._model_params)
+          metrics = self._model_opt(model_loss, self._model_params)
 
-        # ======================================================
-        # PHASE B: update predictor only; encoder output detached.
-        # ======================================================
-        set_requires_grad(self.encoder, False)
-        set_requires_grad(self.encoder_projection, False)
-        set_requires_grad(self.predictor, True)
+          # ======================================================
+          # PHASE B: update predictor only; encoder output detached.
+          # ======================================================
+          set_requires_grad(self.encoder, False)
+          set_requires_grad(self.encoder_projection, False)
+          set_requires_grad(self.predictor, True)
 
-        predictor_loss = self.predictor.predictor_loss(pm_embed.detach())
-        predictor_metrics = self._predictor_opt(
-            predictor_loss, self.predictor.parameters()
+          predictor_loss = self.predictor.predictor_loss(pm_embed.detach())
+          predictor_metrics = self._predictor_opt(
+              predictor_loss, self.predictor.parameters()
         )
       else:
-        metrics = self._model_opt(model_loss, self._model_params)
+          metrics = self._model_opt(model_loss, self._model_params)
 
 
 
@@ -556,19 +556,7 @@ class WorldModel(nn.Module):
   def traverse(self, data, limit=9, inter=3, loc=-1):
     data = self.preprocess(data)
     if self.encoder_kind == 'pmax':
-        raw_embed = self.encoder(data, pred=False)
-
-        print("\n--- PMax traversal diagnostics ---")
-        print("Image shape:", data['image'].shape)
-        print("Action shape:", data['action'].shape)
-        print("Raw embedding shape:", raw_embed.shape)
-
-        embed = raw_embed
-
-        print("Projected embedding shape:", embed.shape)
-        print("Expected z_dim:", self.z_dim)
-        print("---------------------------------\n")
-
+        embed = self.encoder(data, pred=False)
         batch_size, time_steps = data['image'].shape[:2]
         embed = embed.reshape(batch_size, time_steps, self.z_dim)
 

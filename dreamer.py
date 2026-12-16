@@ -373,12 +373,19 @@ def process_episode(config, logger, mode, train_eps, eval_eps, train_stats, epis
 def main(config):
   global eval_score
   eval_score = []
-
   timestamp = datetime.now().strftime('%Y%m%dT%H%M%S')
+
+  if config.logdirname:
+      dirname = f'{timestamp}_{config.logdirname}'
+  else:
+      dirname = timestamp
+
   logdir = pathlib.Path(config.logdir).expanduser()
   logdir = logdir / config.task
   logdir = logdir / 'seed_{}'.format(config.seed)
-  logdir = logdir / timestamp
+  logdir = logdir / dirname
+
+
   config.traindir = config.traindir or logdir / 'train_eps'
   config.evaldir = config.evaldir or logdir / 'eval_eps'
 
@@ -638,15 +645,22 @@ if __name__ == '__main__':
   """
   parser = argparse.ArgumentParser()
   parser.add_argument('--configs', nargs='+', required=True)
+
   args, remaining = parser.parse_known_args()
   configs = yaml.safe_load(
       (pathlib.Path(sys.argv[0]).parent / 'configs.yaml').read_text())
   defaults = {}
   for name in args.configs:
     defaults.update(configs[name])
+    
   parser = argparse.ArgumentParser()
       # set the wandb project where this run will be logged
-
+  parser.add_argument(
+      '--logdirname',
+      type=str,
+      default=None,
+      help='Custom name for the log directory'
+  )
 
   for key, value in sorted(defaults.items(), key=lambda x: x[0]):
     """

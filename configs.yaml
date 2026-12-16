@@ -385,7 +385,7 @@ gymnasium:
 dmc2gym:
   # General
   task: 'dmc2gym_walker_walk'
-  steps: 1e6
+  steps: 3e5 #1e6
   eval_every: 1e4
   log_every: 1e4
   prefill: 2500
