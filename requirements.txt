@@ -3,7 +3,7 @@ numpy==1.23.5
 scipy==1.13.1
 
 # Deep Learning frameworks
-torch
+torch==2.12.1
 torchvision
 tensorboard==2.11.2
 tensorflow==2.11.0
@@ -16,16 +16,22 @@ mujoco==3.2.0
 dm_control==1.0.21.post1
 panda-gym==3.0.7
 mujoco-py==2.1.2.14
+dm-env==2.0
+env==0.1.0
 
 # Utilities & Logging
 pandas==1.4.4
 matplotlib==3.4.1
 moviepy==1.0.3
-einops==0.3.0
+einops==0.8.2
 ruamel.yaml==0.17.4
+ruamel.base==1.0.0
 wandb==0.13.5
-pillow
+pillow==12.3.0
 opencv-python==4.8.1.78
+absl-py==2.5.1
+cloudpickle==3.1.3
+mock==5.2.0
 
 # Build tools
 setuptools<74

@@ -268,7 +268,7 @@ class WorldModel(nn.Module):
         metrics['total_correlation_loss'] = to_np(total_correlation)
         metrics['dimension_wise_kl_loss'] = to_np(dimension_wise_kl)
       else:
-        metrics['total_b_vae_kld_loss'] = to_np[total_b_vae_kld]
+        metrics['total_b_vae_kld_loss'] = to_np(total_b_vae_kld)
     if self.fine_tune:
       metrics['action_free_kl_loss'] = to_np(kl_loss_af)
     if self.distillation:
