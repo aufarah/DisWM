@@ -383,7 +383,13 @@ def main(config):
   logdir = pathlib.Path(config.logdir).expanduser()
   logdir = logdir / config.task
   logdir = logdir / 'seed_{}'.format(config.seed)
-  logdir = logdir / dirname
+
+  # start from certain checkpoint
+  if (config.wm_checkpoint!=None):
+    logdir = logdir / config.wm_checkpoint
+  else:
+    logdir = logdir / dirname
+  
 
 
   config.traindir = config.traindir or logdir / 'train_eps'
@@ -655,12 +661,6 @@ if __name__ == '__main__':
     
   parser = argparse.ArgumentParser()
       # set the wandb project where this run will be logged
-  parser.add_argument(
-      '--logdirname',
-      type=str,
-      default=None,
-      help='Custom name for the log directory'
-  )
 
   for key, value in sorted(defaults.items(), key=lambda x: x[0]):
     """

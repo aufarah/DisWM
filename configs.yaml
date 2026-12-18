@@ -30,7 +30,8 @@ defaults:
   # fine-tune
   fine_tune: False        # DV2 naive fine-tine
   naive_fine_tune: False  # APV fine-tune
-
+  wm_checkpoint: null
+  logdirname: null
 
   # Beta-Vae distillation
   distillation: False
